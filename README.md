@@ -84,6 +84,12 @@ Variables:
 
 For a links-only message, set the main or alternative template to exactly `$list_urls`.
 
+GitLab can hide the target branch in the MR list. When copying or sending a
+template that uses branches, the extension retrieves missing targets for the
+selected MRs from the [GitLab project MR API](https://docs.gitlab.com/api/merge_requests/#list-project-merge-requests)
+using your current session. If a branch is unavailable, the message shows `?`.
+Links-only templates skip this lookup.
+
 ## Marker URL: opening a set of tabs
 
 Navigation to `https://<gitlab-host>/-/glmr/open?<params>` (any host from the settings)
@@ -117,6 +123,11 @@ All logs are prefixed with `[GLMR]`. The webhook URL never appears in the logs.
 
 After editing the code: `chrome://extensions` → ⟳ (Reload) button on the extension card,
 then reload the GitLab page.
+
+To check both MR list layouts locally, run `python3 -m http.server 8000 --bind 127.0.0.1`
+in the project directory and open [the regression test](http://127.0.0.1:8000/tests/mr-list.html)
+in Chrome. It displays **PASS** on success and uses simulated GitLab responses
+and clipboard writes.
 
 ## Files
 

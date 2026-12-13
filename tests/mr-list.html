@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MR list regression test</title>
+<!-- Serve the repository over HTTP and open /tests/mr-list.html in Chrome. -->
+<pre id="result">Running…</pre>
+<main id="content-body">
+  <ul class="issuable-list">
+    <li class="issue" data-testid="issuable-container">
+      <a data-testid="issuable-title-link" href="/org/app/-/issues/1">Issue</a>
+      <ul class="controls"></ul>
+    </li>
+  </ul>
+  <ul class="issuable-list issues-list">
+    <li id="issuable_900" class="issue merge-request" data-testid="issuable-container">
+      <div class="issuable-main-info">
+        <a data-testid="issuable-title-link" href="/org/team/app/-/merge_requests/42">New MR</a>
+        <span data-testid="target-branch"><a><svg></svg>release/1.2</a></span>
+      </div>
+      <ul class="controls">
+        <li><span data-testid="mr-appovals" class="badge-success">Approved</span></li>
+      </ul>
+    </li>
+  </ul>
+</main>
+<script src="../common.js"></script>
+<script>
+  const result = document.querySelector("#result");
+  const content = document.querySelector("main");
+  const find = (selector) => document.querySelector(selector);
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  async function waitFor(condition, message) {
+    const deadline = performance.now() + 2000;
+    while (!condition()) {
+      check(performance.now() < deadline, message);
+      await new Promise(requestAnimationFrame);
+    }
+  }
+
+  const requests = [];
+  let branchLookup;
+  window.fetch = async url => {
+    requests.push(String(url));
+    const endpoint = new URL(url);
+    if (endpoint.pathname === "/api/v4/projects/org%2Fteam%2Fapp/merge_requests" &&
+        endpoint.searchParams.getAll("iids[]").join(",") === "42") {
+      return { ok: true, json: async () => {
+        await branchLookup;
+        return [{ iid: 42, target_branch: "main/stable" }];
+      } };
+    }
+    return Response.json({ approved_by: [{ user: { id: 1 } }, { user: { id: 2 } }], approvals_required: 1 });
+  };
+  let copied;
+  Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { copied = text; } } });
+  Object.assign(window.chrome ||= {}, {
+    runtime: { id: "test" },
+    storage: { sync: { get: (defaults, done) => done({
+      ...defaults, templateMain: "$list_formatted", templateAlt: "$list_urls",
+      oneApproverList: "main/stable, main"
+    }) } }
+  });
+</script>
+<script src="../content.js"></script>
+<script>
+  async function run() {
+    check(document.querySelectorAll(".glmr-check").length === 1 && find(".merge-request .glmr-check"),
+      "Only the MR should be selectable");
+    check(requests.length === 1 && requests[0] === location.origin + "/api/v4/projects/org%2Fteam%2Fapp/merge_requests/42/approvals",
+      "Use the MR link, not the row ID, to request approvals");
+    await waitFor(() => find(".controls li + li .glmr-approvals.badge-success")?.textContent === "Approvals: 2",
+      "Show the actual approver count next to GitLab's badge");
+    find("#glmr-select-all").click();
+    const panel = find("#glmr-panel-host").shadowRoot;
+    panel.querySelector("#copy").click();
+    const mrUrl = `${location.origin}/org/team/app/-/merge_requests/42`;
+    await waitFor(() => copied === `New MR (release/1.2) ${mrUrl} (2 approvers)`,
+      "Copy the selected title, branch and absolute URL");
+
+    find('[data-testid="target-branch"]').remove();
+    panel.querySelector("#copyAlt").click();
+    await waitFor(() => copied === mrUrl, "Copy URLs even when the branch is hidden");
+    check(requests.length === 1, "Skip branch lookups for visible branches and URL-only templates");
+    panel.querySelector("#copy").click();
+    await waitFor(() => copied === `New MR (main/stable) ${mrUrl}`,
+      "Resolve hidden targets before applying the one-approver list");
+
+    let release;
+    branchLookup = new Promise(resolve => { release = resolve; });
+    panel.querySelector("#copy").click();
+    await waitFor(() => requests.length === 3, "Start the delayed branch lookup");
+    panel.querySelector("#copyAlt").click();
+    await waitFor(() => copied === mrUrl, "Allow URL-only copy while a branch lookup is pending");
+    release();
+    await new Promise(requestAnimationFrame);
+    check(copied === mrUrl, "A delayed branch lookup must not overwrite the newer copy");
+
+    find(".issues-list").replaceChildren();
+    await waitFor(() => !find("#glmr-select-all") && panel.querySelector("#count").textContent === "0",
+      "Clear selection controls when a filter returns no results");
+
+    history.replaceState(null, "", "?state=merged");
+    content.innerHTML = `<div class="merge-requests-holder"><ul>
+      <li id="merge_request_7">
+        <div class="merge-request-title title"><a href="/org/app/-/merge_requests/7">Old MR</a></div>
+        <span class="project-ref-path"><a>main</a></span>
+        <ul class="controls"></ul>
+      </li>
+    </ul></div>`;
+    await waitFor(() => !find(".glmr-check") && find(".controls .glmr-approvals")?.textContent === "Approvals: 2",
+      "Keep counts but hide checkboxes on the legacy merged list");
+    history.replaceState(null, "", "?state=opened");
+    content.append(document.createElement("div"));
+    await waitFor(() => find(".glmr-check"), "Restore selection on the open tab");
+    find(".glmr-check").click();
+    panel.querySelector("#copy").click();
+    await waitFor(() => copied === `Old MR (main) ${location.origin}/org/app/-/merge_requests/7`,
+      "Keep copying legacy rows after navigation");
+  }
+
+  run().then(() => { result.textContent = "PASS"; }).catch(error => {
+    result.textContent = "FAIL " + error.message;
+    throw error;
+  });
+</script>

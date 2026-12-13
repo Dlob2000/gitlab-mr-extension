@@ -10,8 +10,18 @@
   const log = (...args) => console.log("[GLMR]", ...args);
   const warn = (...args) => console.warn("[GLMR]", ...args);
 
-  const LIST_SELECTOR = "#content-body div.merge-requests-holder ul";
-  const MR_LINK_SELECTOR = "div.issuable-main-info .merge-request-title a, .merge-request-title.title a";
+  // GitLab's new list is shared with issues. Match MR rows, not the first
+  // issuable list (or one of the nested controls lists).
+  const MR_ROW_SELECTOR = [
+    "#content-body ul.issuable-list > li.merge-request",
+    '#content-body .merge-requests-holder ul > li[id^="merge_request_"]'
+  ].join(", ");
+  const MR_LINK_SELECTOR = [
+    'a[data-testid="issuable-title-link"]',
+    "div.issuable-main-info .merge-request-title a",
+    ".merge-request-title.title a"
+  ].join(", ");
+  const TARGET_BRANCH_SELECTOR = '[data-testid="target-branch"] a, span.project-ref-path a';
   const CHECK_CLASS = "glmr-check";
   const WRAP_CLASS = "glmr-check-wrap";
   const APPROVAL_CLASS = "glmr-approvals";
@@ -61,6 +71,10 @@
         margin: 0;
         cursor: pointer;
       }
+      ul.controls > li.${APPROVAL_WRAP_CLASS} {
+        display: flex;
+        margin-right: 0;
+      }
       .${APPROVAL_CLASS} {
         white-space: nowrap;
       }
@@ -73,8 +87,6 @@
   }
 
   // ---------- Checkboxes ----------
-
-  let listWasMissing = true;
 
   // Checkboxes make sense only on the "Open" tab: GitLab puts the tab state
   // into the URL as ?state=opened (no param means the default Open tab).
@@ -89,12 +101,15 @@
     const wraps = document.querySelectorAll(`.${WRAP_CLASS}`);
     if (!wraps.length) return;
     for (const wrap of wraps) wrap.remove();
-    log(`checkboxes removed: ${wraps.length} (state is not "open")`);
-    updatePanel();
+    log(`checkboxes removed: ${wraps.length}`);
   }
 
   function ensureSelectAll(list) {
-    if (document.getElementById(SELECT_ALL_WRAP_ID)) return;
+    const existing = document.getElementById(SELECT_ALL_WRAP_ID);
+    if (existing) {
+      if (existing.nextElementSibling !== list) list.before(existing);
+      return;
+    }
     const wrap = document.createElement("label");
     wrap.id = SELECT_ALL_WRAP_ID;
     const cb = document.createElement("input");
@@ -108,7 +123,7 @@
     });
     wrap.appendChild(cb);
     wrap.appendChild(document.createTextNode("Select all"));
-    list.parentElement.insertBefore(wrap, list);
+    list.before(wrap);
     log("select-all checkbox added");
   }
 
@@ -121,26 +136,13 @@
     master.indeterminate = checked > 0 && checked < total;
   }
 
-  function addCheckboxes() {
-    if (!isOpenState()) {
+  function addCheckboxes(items) {
+    if (!items.length || !isOpenState()) {
       removeCheckboxes();
       return;
     }
-    const list = document.querySelector(LIST_SELECTOR);
-    if (!list) {
-      if (!listWasMissing) {
-        log("MR list disappeared from the DOM (selector:", LIST_SELECTOR + ")");
-        listWasMissing = true;
-      }
-      return;
-    }
-    if (listWasMissing) {
-      log("MR list found:", LIST_SELECTOR);
-      listWasMissing = false;
-    }
-    const items = list.querySelectorAll('li[id^="merge_request_"]');
     let added = 0;
-    for (const li of items) {
+    for (const { li } of items) {
       if (li.querySelector(`.${CHECK_CLASS}`)) continue;
       added++;
       const wrap = document.createElement("span");
@@ -161,10 +163,8 @@
     if (added > 0) {
       log(`checkboxes added: +${added} (total MR items: ${items.length})`);
     }
-    if (items.length > 0) {
-      ensureSelectAll(list);
-      syncSelectAll();
-    }
+    ensureSelectAll(items[0].li.parentElement);
+    syncSelectAll();
   }
 
   function getAllBoxes() {
@@ -186,14 +186,17 @@
   const approvalQueue = [];
   const approvalControllers = new Set();
 
-  function getApprovalApiUrl(link) {
+  function getMrLinks(link) {
+    if (!link?.getAttribute("href")) return null;
     try {
       const url = new URL(link.getAttribute("href"), location.href);
       if (url.origin !== location.origin) return null;
       const match = /^\/(.+)\/-\/merge_requests\/(\d+)(?:\/.*)?$/.exec(url.pathname);
       if (!match) return null;
       const project = encodeURIComponent(decodeURIComponent(match[1]));
-      return `${url.origin}/api/v4/projects/${project}/merge_requests/${match[2]}/approvals`;
+      const listApiUrl = `${url.origin}/api/v4/projects/${project}/merge_requests`;
+      const iid = match[2];
+      return { url: url.href, iid, listApiUrl, approvalApiUrl: `${listApiUrl}/${iid}/approvals` };
     } catch (_) {
       return null;
     }
@@ -245,14 +248,10 @@
     }
   }
 
-  function updateApprovalCounts() {
-    const list = document.querySelector(LIST_SELECTOR);
-    if (!list || disposed) return;
-    for (const li of list.querySelectorAll('li[id^="merge_request_"]')) {
-      const link = li.querySelector(MR_LINK_SELECTOR);
-      const apiUrl = link && getApprovalApiUrl(link);
+  function updateApprovalCounts(items) {
+    for (const { li, apiUrl } of items) {
       const controls = li.querySelector("ul.controls");
-      if (!apiUrl || !controls) continue;
+      if (!controls) continue;
 
       let badge = li.querySelector(`.${APPROVAL_CLASS}`);
       if (!badge) {
@@ -262,7 +261,7 @@
       let badgeItem = controls.querySelector(`.${APPROVAL_WRAP_CLASS}`);
       if (!badgeItem) {
         badgeItem = document.createElement("li");
-        badgeItem.className = `${APPROVAL_WRAP_CLASS} gl-display-flex gl-mr-0!`;
+        badgeItem.className = APPROVAL_WRAP_CLASS;
       }
       if (badge.parentElement !== badgeItem) badgeItem.appendChild(badge);
 
@@ -312,30 +311,21 @@
 
   function parseMr(li) {
     const link = li.querySelector(MR_LINK_SELECTOR);
-    if (!link) {
+    const links = getMrLinks(link);
+    if (!links) {
       warn("MR link/title not found in item:", li.id || li);
       return null;
     }
 
     const title = link.textContent.trim();
-    let url = link.getAttribute("href") || "";
-    try {
-      url = new URL(url, location.origin).href; // make absolute
-    } catch (_) {
-      /* keep as is */
-    }
-
-    const refLink = li.querySelector("span.project-ref-path a");
+    const refLink = li.querySelector(TARGET_BRANCH_SELECTOR);
     const version = refLink ? refLink.textContent.trim() : "";
-    if (!refLink) {
-      warn("target version not found (span.project-ref-path a) in:", li.id || li);
-    }
 
-    const approval = approvalCache.get(getApprovalApiUrl(link));
+    const approval = approvalCache.get(links.approvalApiUrl);
     const approvalsGiven = approval?.status === "ready" ? approval.approvalsGiven : null;
     const approvalsRequired = approval?.status === "ready" ? approval.approvalsRequired : null;
 
-    return { title, url, version, approvalsGiven, approvalsRequired };
+    return { title, ...links, version, approvalsGiven, approvalsRequired };
   }
 
   function collectSelectedMrs() {
@@ -348,6 +338,33 @@
     }
     log("collected data of selected MRs:", mrs);
     return mrs;
+  }
+
+  // GitLab omits the target link for the default branch. Look up only the
+  // selected rows missing a branch, in one request per project.
+  async function fillMissingBranches(mrs) {
+    const missing = mrs.filter(mr => !mr.version);
+    if (!missing.length) return;
+    const signal = AbortSignal.timeout(4000);
+    for (const [listApiUrl, group] of Map.groupBy(missing, mr => mr.listApiUrl)) {
+      const params = new URLSearchParams({ per_page: "100" });
+      for (const mr of group) params.append("iids[]", mr.iid);
+      try {
+        const response = await fetch(`${listApiUrl}?${params}`, {
+          credentials: "same-origin", redirect: "error", signal
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        const branches = new Map(data.map(item => [String(item.iid), item.target_branch]));
+        for (const mr of group) {
+          const branch = branches.get(mr.iid);
+          if (typeof branch === "string") mr.version = branch;
+        }
+      } catch (e) {
+        // Keep the existing "?" placeholder when the API is unavailable.
+        warn("target branch unavailable:", e.message);
+      }
+    }
   }
 
   // ---------- Floating panel (Shadow DOM) ----------
@@ -494,6 +511,10 @@
       showNotice("Failed to extract data of the selected MRs", false);
       return null;
     }
+    if (/\$list(?!_urls)/.test(settings[templateKey])) {
+      await fillMissingBranches(mrs);
+      if (disposed) return null;
+    }
     const oneApprover = new Set(glmrParseList(settings.oneApproverList));
     const text = glmrRenderTemplate(settings[templateKey], mrs, oneApprover, style);
     if (!text || !text.trim()) {
@@ -505,9 +526,13 @@
     return { settings, text, mrs };
   }
 
+  let latestCopy = 0;
+
   async function onCopy(templateKey) {
+    const requestId = ++latestCopy;
     const res = await renderMessage(templateKey, "plain");
-    if (!res) return;
+    // A newer copy may finish first while this one waits for hidden branches.
+    if (!res || disposed || requestId !== latestCopy) return;
     try {
       await navigator.clipboard.writeText(res.text);
       log("copied to clipboard,", res.text.length, "characters");
@@ -519,17 +544,17 @@
   }
 
   async function onSendToSlack() {
-    const res = await renderMessage("templateMain", "slack");
-    if (!res) return;
-    if (!res.settings.webhookUrl) {
-      warn("Webhook URL is not set — cannot send");
-      showNotice("Webhook URL is not set — open the extension settings", false);
-      chrome.runtime.sendMessage({ type: "glmr:openOptions" });
-      return;
-    }
     panelRefs.send.disabled = true;
-    log("sending to Slack via background…");
     try {
+      const res = await renderMessage("templateMain", "slack");
+      if (!res) return;
+      if (!res.settings.webhookUrl) {
+        warn("Webhook URL is not set — cannot send");
+        showNotice("Webhook URL is not set — open the extension settings", false);
+        chrome.runtime.sendMessage({ type: "glmr:openOptions" });
+        return;
+      }
+      log("sending to Slack via background…");
       const reply = await chrome.runtime.sendMessage({
         type: "glmr:sendToSlack",
         text: res.text,
@@ -553,15 +578,24 @@
 
   let scanFrame = null;
 
+  function scanList() {
+    const items = [];
+    for (const li of document.querySelectorAll(MR_ROW_SELECTOR)) {
+      const links = getMrLinks(li.querySelector(MR_LINK_SELECTOR));
+      if (links) items.push({ li, apiUrl: links.approvalApiUrl });
+    }
+    addCheckboxes(items);
+    updateApprovalCounts(items);
+    // A filter change can replace or empty the list.
+    if (panelHost) updatePanel();
+  }
+
   function scheduleScan() {
     if (disposed || scanFrame !== null) return;
     scanFrame = requestAnimationFrame(() => {
       scanFrame = null;
       if (disposed) return;
-      addCheckboxes();
-      updateApprovalCounts();
-      // The list may have been re-rendered — refresh the counter/panel visibility.
-      if (panelHost) updatePanel();
+      scanList();
     });
   }
 
@@ -573,8 +607,7 @@
   document.dispatchEvent(new Event(TAKEOVER_EVENT));
 
   injectCheckboxStyles();
-  addCheckboxes();
-  updateApprovalCounts();
+  scanList();
 
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { childList: true, subtree: true });
